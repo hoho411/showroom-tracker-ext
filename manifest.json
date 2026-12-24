@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "SHOWROOM 即時掉塔／送禮統計",
+  "version": "1.0.0",
+  "description": "在 SHOWROOM Live 直播頁面即時追蹤本場送禮、掉塔次數與分數排名。",
+  "permissions": ["storage"],
+  "host_permissions": [
+    "https://www.showroom-live.com/*",
+    "https://online.showroom-live.com/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["https://www.showroom-live.com/r/*"],
+      "js": ["content.js"],
+      "css": ["panel.css"],
+      "run_at": "document_idle"
+    }
+  ]
+}
