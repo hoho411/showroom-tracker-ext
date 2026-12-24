@@ -1,12 +1,14 @@
 (() => {
   'use strict';
 
-  const MAX_FEED_ITEMS = 250;
+  const MAX_FEED_ITEMS = 300;
+  const MAX_PERSIST_EVENTS = 1500;
   const TOWER_POINT_THRESHOLD = 10000;
   const EVENT_MULTIPLIER = 2.5;
   const PING_INTERVAL_MS = 60000;
   const STAGE_POLL_INTERVAL_MS = 5000;
-  const STORAGE_KEY = 'sr_tracker_prefs_v1';
+  const PREFS_KEY = 'sr_tracker_prefs_v2';
+  const SESSION_KEY_PREFIX = 'sr_tracker_session_';
 
   const state = {
     roomUrlKey: null,
@@ -21,6 +23,8 @@
     stagePollTimer: null,
     stageRefreshDebounce: null,
     reconnectTimer: null,
+    persistTimer: null,
+    towerBannerTimer: null,
     reconnectAttempts: 0,
     destroyed: false,
 
@@ -29,58 +33,164 @@
     minPointFilter: 'paid', // all | paid | 500 | 10000
     useEventMultiplier: false,
     primaryDisplay: 'g', // g | official
+    compact: false,
     minimized: false,
+    panelPos: null, // { left, top }
 
     // Data
-    giftCatalog: new Map(), // gift_id -> { id, name, point, free, isTower }
-    users: new Map(),       // user_id -> { userId, name, events, lastAt }
-    stageList: [],          // [{ rank, userId, name, point, hasOfficialPoint }]
+    giftCatalog: new Map(), // gift_id -> { id, name, point, free, isTower, image }
+    unknownGifts: new Set(),
+    users: new Map(),       // user_id -> { userId, name, events: [], lastAt }
+    stageList: [],          // [{ rank, delta, userId, name, avatarUrl, point, hasOfficialPoint }]
+    prevRankByUser: new Map(), // userId -> rank
     stageSource: '',        // 'stage_user_list' | 'summary_ranking' | ''
     stageUpdatedAt: 0,
-    feed: [],               // [{ id, createdAt, userId, userName, giftId, giftName, count, unitPoint, baseTotal, isTower, free }]
+    feed: [],               // [{ id, createdAt, userId, userName, giftId, giftName, giftImage, count, unitPoint, baseTotal, isTower, free }]
     seenKeys: new Set(),
     renderScheduled: false,
   };
 
   let ui = null;
 
-  function loadPrefs() {
+  function storageGet(keys) {
+    return new Promise((resolve) => {
+      try {
+        if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+          chrome.storage.local.get(keys, (res) => resolve(res || {}));
+          return;
+        }
+      } catch (_) {
+        // Ignore
+      }
+      resolve({});
+    });
+  }
+
+  function storageSet(obj) {
     try {
       if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-        chrome.storage.local.get(STORAGE_KEY, (res) => {
-          const prefs = res && res[STORAGE_KEY];
-          if (prefs) {
-            if (prefs.minPointFilter) state.minPointFilter = prefs.minPointFilter;
-            if (typeof prefs.useEventMultiplier === 'boolean') state.useEventMultiplier = prefs.useEventMultiplier;
-            if (prefs.primaryDisplay === 'g' || prefs.primaryDisplay === 'official') state.primaryDisplay = prefs.primaryDisplay;
-            if (typeof prefs.minimized === 'boolean') state.minimized = prefs.minimized;
-            if (prefs.activeTab === 'ranking' || prefs.activeTab === 'feed') state.activeTab = prefs.activeTab;
-          }
-          syncPrefsToUI();
-          scheduleRender();
-        });
+        chrome.storage.local.set(obj);
       }
     } catch (_) {
-      // Ignore storage errors
+      // Ignore
     }
   }
 
+  async function loadPrefs() {
+    const res = await storageGet(PREFS_KEY);
+    const prefs = res[PREFS_KEY];
+    if (prefs) {
+      if (prefs.minPointFilter) state.minPointFilter = prefs.minPointFilter;
+      if (typeof prefs.useEventMultiplier === 'boolean') state.useEventMultiplier = prefs.useEventMultiplier;
+      if (prefs.primaryDisplay === 'g' || prefs.primaryDisplay === 'official') state.primaryDisplay = prefs.primaryDisplay;
+      if (typeof prefs.compact === 'boolean') state.compact = prefs.compact;
+      if (typeof prefs.minimized === 'boolean') state.minimized = prefs.minimized;
+      if (prefs.activeTab === 'ranking' || prefs.activeTab === 'feed') state.activeTab = prefs.activeTab;
+      if (prefs.panelPos && typeof prefs.panelPos.left === 'number' && typeof prefs.panelPos.top === 'number') {
+        state.panelPos = prefs.panelPos;
+      }
+    }
+    applyPanelPosition();
+    syncPrefsToUI();
+    scheduleRender();
+  }
+
   function savePrefs() {
-    try {
-      if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
-        chrome.storage.local.set({
-          [STORAGE_KEY]: {
-            minPointFilter: state.minPointFilter,
-            useEventMultiplier: state.useEventMultiplier,
-            primaryDisplay: state.primaryDisplay,
-            minimized: state.minimized,
-            activeTab: state.activeTab,
-          },
+    storageSet({
+      [PREFS_KEY]: {
+        minPointFilter: state.minPointFilter,
+        useEventMultiplier: state.useEventMultiplier,
+        primaryDisplay: state.primaryDisplay,
+        compact: state.compact,
+        minimized: state.minimized,
+        activeTab: state.activeTab,
+        panelPos: state.panelPos,
+      },
+    });
+  }
+
+  function getSessionStorageKey(roomId) {
+    return `${SESSION_KEY_PREFIX}${roomId}`;
+  }
+
+  async function restoreSession(roomId, liveId) {
+    if (!roomId || !liveId) return false;
+    const key = getSessionStorageKey(roomId);
+    const res = await storageGet(key);
+    const saved = res[key];
+    if (!saved || String(saved.liveId) !== String(liveId)) {
+      return false;
+    }
+
+    state.users.clear();
+    if (Array.isArray(saved.users)) {
+      for (const u of saved.users) {
+        if (!u || !u.userId) continue;
+        state.users.set(String(u.userId), {
+          userId: String(u.userId),
+          name: u.name || `User ${u.userId}`,
+          events: Array.isArray(u.events) ? u.events : [],
+          lastAt: Number(u.lastAt) || 0,
         });
       }
-    } catch (_) {
-      // Ignore storage errors
     }
+
+    state.feed = Array.isArray(saved.feed) ? saved.feed.slice(0, MAX_FEED_ITEMS) : [];
+    state.seenKeys = new Set(Array.isArray(saved.seenKeys) ? saved.seenKeys : []);
+    state.unknownGifts = new Set(Array.isArray(saved.unknownGifts) ? saved.unknownGifts : []);
+    state.prevRankByUser = new Map(Array.isArray(saved.prevRankEntries) ? saved.prevRankEntries : []);
+    updateUnknownBadge();
+    scheduleRender();
+    return true;
+  }
+
+  function schedulePersistSession() {
+    if (!state.roomId || !state.liveId || state.persistTimer) return;
+    state.persistTimer = setTimeout(() => {
+      state.persistTimer = null;
+      persistSessionNow();
+    }, 1500);
+  }
+
+  function persistSessionNow() {
+    if (!state.roomId || !state.liveId) return;
+    const key = getSessionStorageKey(state.roomId);
+    const usersArr = [];
+    for (const u of state.users.values()) {
+      usersArr.push({
+        userId: u.userId,
+        name: u.name,
+        events: u.events.slice(-MAX_PERSIST_EVENTS),
+        lastAt: u.lastAt,
+      });
+    }
+    storageSet({
+      [key]: {
+        liveId: String(state.liveId),
+        savedAt: Math.floor(Date.now() / 1000),
+        users: usersArr,
+        feed: state.feed.slice(0, MAX_FEED_ITEMS),
+        seenKeys: Array.from(state.seenKeys).slice(-3000),
+        unknownGifts: Array.from(state.unknownGifts).slice(-100),
+        prevRankEntries: Array.from(state.prevRankByUser.entries()).slice(0, 50),
+      },
+    });
+  }
+
+  function clearCurrentSessionData() {
+    state.users.clear();
+    state.feed = [];
+    state.seenKeys.clear();
+    state.unknownGifts.clear();
+    state.prevRankByUser.clear();
+    state.stageList = [];
+    state.stageSource = '';
+    state.stageUpdatedAt = 0;
+    if (state.roomId) {
+      storageSet({ [getSessionStorageKey(state.roomId)]: null });
+    }
+    updateUnknownBadge();
+    scheduleRender();
   }
 
   function getRoomUrlKey() {
@@ -134,13 +244,60 @@
     return state.useEventMultiplier ? EVENT_MULTIPLIER : 1;
   }
 
+  function applyPanelPosition() {
+    if (!ui || !state.panelPos) return;
+    const maxLeft = Math.max(0, window.innerWidth - 200);
+    const maxTop = Math.max(0, window.innerHeight - 60);
+    const left = Math.min(Math.max(0, state.panelPos.left), maxLeft);
+    const top = Math.min(Math.max(0, state.panelPos.top), maxTop);
+    ui.panel.style.right = 'auto';
+    ui.panel.style.left = `${left}px`;
+    ui.panel.style.top = `${top}px`;
+  }
+
+  function triggerTowerAlert(userName, giftName, count, baseTotal) {
+    if (!ui) return;
+    ui.panel.classList.remove('sr-tower-flash');
+    ui.toggle.classList.remove('sr-tower-flash');
+    void ui.panel.offsetWidth; // Restart animation
+    ui.panel.classList.add('sr-tower-flash');
+    ui.toggle.classList.add('sr-tower-flash');
+
+    if (ui.toggleText) {
+      ui.toggleText.textContent = `🗼 ${userName} +${formatNumber(baseTotal)}G`;
+      if (state.towerBannerTimer) clearTimeout(state.towerBannerTimer);
+      state.towerBannerTimer = setTimeout(() => {
+        if (ui && ui.toggleText) ui.toggleText.textContent = '掉塔統計';
+      }, 6000);
+    }
+
+    setStatus('live', `🗼 ${userName} 掉了 ${giftName}×${count}`);
+    setTimeout(() => {
+      if (state.status === 'live') {
+        setStatus('live', '即時監聽中 (LIVE)');
+      }
+    }, 5000);
+  }
+
+  function updateUnknownBadge() {
+    if (!ui || !ui.unknownBadge) return;
+    const count = state.unknownGifts.size;
+    if (count === 0) {
+      ui.unknownBadge.style.display = 'none';
+      return;
+    }
+    ui.unknownBadge.style.display = 'inline-block';
+    ui.unknownBadge.textContent = `未知 ${count}`;
+    ui.unknownBadge.title = `未在禮物表找到的禮物 ID: ${Array.from(state.unknownGifts).join(', ')}`;
+  }
+
   function createUI() {
     if (document.getElementById('sr-tracker-panel')) return;
 
     const toggle = document.createElement('button');
     toggle.id = 'sr-tracker-toggle';
     toggle.className = 'sr-hidden';
-    toggle.innerHTML = `<span class="sr-dot connecting" id="sr-toggle-dot"></span><span>掉塔統計</span>`;
+    toggle.innerHTML = `<span class="sr-dot connecting" id="sr-toggle-dot"></span><span id="sr-toggle-text">掉塔統計</span>`;
 
     const panel = document.createElement('div');
     panel.id = 'sr-tracker-panel';
@@ -157,7 +314,10 @@
       </div>
       <div class="sr-status-bar">
         <span id="sr-status-text">連線中...</span>
-        <span id="sr-catalog-text">禮物表 0 項</span>
+        <span class="sr-status-right">
+          <span class="sr-unknown-badge" id="sr-unknown-badge" style="display:none">未知 0</span>
+          <span id="sr-catalog-text">禮物表 0 項</span>
+        </span>
       </div>
       <div class="sr-summary">
         <div class="sr-stat">
@@ -182,6 +342,7 @@
         </select>
         <button class="sr-chip-btn active" id="sr-btn-display" title="切換主數字顯示：已抓 G 數 / 官方 pt">主顯 G</button>
         <button class="sr-chip-btn" id="sr-btn-mult" title="切換活動貢獻 2.5 倍加成估算">2.5x</button>
+        <button class="sr-chip-btn" id="sr-btn-compact" title="切換緊湊模式">精簡</button>
       </div>
       <div class="sr-tabs">
         <button class="sr-tab active" data-tab="ranking">壇上即時 (1-15)</button>
@@ -189,8 +350,9 @@
       </div>
       <div class="sr-body" id="sr-body"></div>
       <div class="sr-footer">
-        <button class="sr-footer-btn" id="sr-btn-export">匯出 CSV</button>
-        <button class="sr-footer-btn danger" id="sr-btn-reset">清空統計</button>
+        <button class="sr-footer-btn" id="sr-btn-copy" title="複製 Top 15 排行文字（方便貼去 Discord / 群組）">複製排行</button>
+        <button class="sr-footer-btn" id="sr-btn-export" title="匯出目前分頁 CSV">匯出 CSV</button>
+        <button class="sr-footer-btn danger" id="sr-btn-reset">清空</button>
       </div>
     `;
 
@@ -200,11 +362,13 @@
     ui = {
       toggle,
       toggleDot: toggle.querySelector('#sr-toggle-dot'),
+      toggleText: toggle.querySelector('#sr-toggle-text'),
       panel,
       dragHandle: panel.querySelector('#sr-drag-handle'),
       statusDot: panel.querySelector('#sr-status-dot'),
       roomTitle: panel.querySelector('#sr-room-title'),
       statusText: panel.querySelector('#sr-status-text'),
+      unknownBadge: panel.querySelector('#sr-unknown-badge'),
       catalogText: panel.querySelector('#sr-catalog-text'),
       totalLabel: panel.querySelector('#sr-total-label'),
       statTotal: panel.querySelector('#sr-stat-total'),
@@ -213,10 +377,12 @@
       filterSelect: panel.querySelector('#sr-filter-select'),
       btnDisplay: panel.querySelector('#sr-btn-display'),
       btnMult: panel.querySelector('#sr-btn-mult'),
+      btnCompact: panel.querySelector('#sr-btn-compact'),
       tabs: Array.from(panel.querySelectorAll('.sr-tab')),
       body: panel.querySelector('#sr-body'),
       btnReconnect: panel.querySelector('#sr-btn-reconnect'),
       btnMinimize: panel.querySelector('#sr-btn-minimize'),
+      btnCopy: panel.querySelector('#sr-btn-copy'),
       btnExport: panel.querySelector('#sr-btn-export'),
       btnReset: panel.querySelector('#sr-btn-reset'),
     };
@@ -257,6 +423,12 @@
       scheduleRender();
     });
 
+    ui.btnCompact.addEventListener('click', () => {
+      state.compact = !state.compact;
+      savePrefs();
+      syncPrefsToUI();
+    });
+
     ui.tabs.forEach((tab) => {
       tab.addEventListener('click', () => {
         state.activeTab = tab.dataset.tab;
@@ -266,15 +438,13 @@
       });
     });
 
-    ui.btnExport.addEventListener('click', exportCSV);
+    ui.btnCopy.addEventListener('click', copyTop15Text);
+    ui.btnExport.addEventListener('click', handleExportCSV);
 
     ui.btnReset.addEventListener('click', () => {
       if (state.feed.length === 0 && state.users.size === 0) return;
       if (window.confirm('確定要清空本場已累計的送禮／掉塔統計資料嗎？')) {
-        state.users.clear();
-        state.feed = [];
-        state.seenKeys.clear();
-        scheduleRender();
+        clearCurrentSessionData();
       }
     });
 
@@ -309,27 +479,37 @@
       const dy = e.clientY - startY;
       const maxLeft = Math.max(0, window.innerWidth - panel.offsetWidth);
       const maxTop = Math.max(0, window.innerHeight - 60);
-      panel.style.left = `${Math.min(Math.max(0, origLeft + dx), maxLeft)}px`;
-      panel.style.top = `${Math.min(Math.max(0, origTop + dy), maxTop)}px`;
+      const nextLeft = Math.min(Math.max(0, origLeft + dx), maxLeft);
+      const nextTop = Math.min(Math.max(0, origTop + dy), maxTop);
+      panel.style.left = `${nextLeft}px`;
+      panel.style.top = `${nextTop}px`;
+      state.panelPos = { left: Math.round(nextLeft), top: Math.round(nextTop) };
     });
 
     window.addEventListener('mouseup', () => {
-      dragging = false;
+      if (dragging) {
+        dragging = false;
+        savePrefs();
+      }
     });
   }
 
   function syncPrefsToUI() {
     if (!ui) return;
     ui.panel.classList.toggle('sr-hidden', state.minimized);
+    ui.panel.classList.toggle('sr-compact', state.compact);
     ui.toggle.classList.toggle('sr-hidden', !state.minimized);
     ui.filterSelect.value = state.minPointFilter;
-    if (ui.btnDisplay) {
-      const isG = state.primaryDisplay === 'g';
-      ui.btnDisplay.textContent = isG ? '主顯 G' : '主顯 pt';
-      ui.btnDisplay.classList.toggle('active', isG);
-    }
+
+    const isG = state.primaryDisplay === 'g';
+    ui.btnDisplay.textContent = isG ? '主顯 G' : '主顯 pt';
+    ui.btnDisplay.classList.toggle('active', isG);
     ui.btnMult.classList.toggle('active', state.useEventMultiplier);
+    ui.btnCompact.classList.toggle('active', state.compact);
     ui.totalLabel.textContent = state.useEventMultiplier ? '累計總分 (2.5x pt)' : '累計總分 (G)';
+
+    ui.btnExport.textContent = state.activeTab === 'feed' ? '匯出流水' : '匯出排行';
+
     ui.tabs.forEach((tab) => {
       tab.classList.toggle('active', tab.dataset.tab === state.activeTab);
     });
@@ -372,6 +552,7 @@
           name,
           point,
           free,
+          image: item.image || item.image_m || '',
           isTower: isTowerGift(name, point),
         });
       }
@@ -387,7 +568,7 @@
     }
   }
 
-  function recordGiftEvent({ userId, userName, giftId, count, createdAt, gt }) {
+  function recordGiftEvent({ userId, userName, giftId, count, createdAt, gt, isLiveEvent }) {
     const uid = String(userId || 'unknown');
     const gid = Number(giftId);
     const num = Math.max(1, Number(count) || 1);
@@ -401,11 +582,18 @@
       state.seenKeys.delete(oldest);
     }
 
-    const meta = state.giftCatalog.get(gid) || {
+    const catalogItem = state.giftCatalog.get(gid);
+    if (!catalogItem && !Number.isNaN(gid) && gid > 0) {
+      state.unknownGifts.add(gid);
+      updateUnknownBadge();
+    }
+
+    const meta = catalogItem || {
       id: gid,
       name: `禮物 #${gid}`,
       point: 0,
       free: Number(gt) === 2,
+      image: '',
       isTower: false,
     };
 
@@ -420,6 +608,7 @@
       userName: userName || `User ${uid}`,
       giftId: gid,
       giftName: meta.name,
+      giftImage: meta.image || '',
       count: num,
       unitPoint,
       baseTotal,
@@ -427,13 +616,11 @@
       free: meta.free,
     };
 
-    // Update feed (newest first)
     state.feed.unshift(event);
     if (state.feed.length > MAX_FEED_ITEMS) {
       state.feed.length = MAX_FEED_ITEMS;
     }
 
-    // Update user aggregate
     let user = state.users.get(uid);
     if (!user) {
       user = {
@@ -456,7 +643,12 @@
       isTower,
     });
 
+    if (isLiveEvent && isTower) {
+      triggerTowerAlert(event.userName, meta.name, num, baseTotal);
+    }
+
     scheduleStageRefresh();
+    schedulePersistSession();
     scheduleRender();
   }
 
@@ -469,13 +661,44 @@
     const rawPoint = item.point ?? u.point;
     const hasOfficialPoint = rawPoint !== undefined && rawPoint !== null && rawPoint !== '';
     const point = hasOfficialPoint ? Number(rawPoint) || 0 : 0;
+    const avatarUrl = u.avatar_url || item.avatar_url || '';
     return {
       rank,
+      delta: null,
       userId,
       name,
+      avatarUrl,
       point,
       hasOfficialPoint,
     };
+  }
+
+  function applyStageSnapshot(list, source) {
+    const hadPrev = state.prevRankByUser.size > 0;
+    const nextMap = new Map();
+
+    for (const entry of list) {
+      if (hadPrev) {
+        if (!state.prevRankByUser.has(entry.userId)) {
+          entry.delta = 'new';
+        } else {
+          const prev = state.prevRankByUser.get(entry.userId);
+          entry.delta = prev - entry.rank; // positive = moved up
+        }
+      } else {
+        entry.delta = 0;
+      }
+      if (entry.userId) {
+        nextMap.set(entry.userId, entry.rank);
+      }
+    }
+
+    state.prevRankByUser = nextMap;
+    state.stageList = list;
+    state.stageSource = source;
+    state.stageUpdatedAt = Math.floor(Date.now() / 1000);
+    schedulePersistSession();
+    scheduleRender();
   }
 
   async function fetchStageRanking(roomId) {
@@ -484,31 +707,26 @@
       const data = await fetchJson(`/api/live/stage_user_list?room_id=${encodeURIComponent(roomId)}`);
       const rawList = Array.isArray(data.stage_user_list) ? data.stage_user_list : [];
       if (rawList.length > 0) {
-        state.stageList = rawList
+        const normalized = rawList
           .map((item, idx) => normalizeStageEntry(item, idx + 1))
           .filter(Boolean)
           .sort((a, b) => a.rank - b.rank);
-        state.stageSource = 'stage_user_list';
-        state.stageUpdatedAt = Math.floor(Date.now() / 1000);
-        scheduleRender();
+        applyStageSnapshot(normalized, 'stage_user_list');
         return;
       }
     } catch (err) {
       console.warn('[SR Tracker] 無法讀取 stage_user_list:', err);
     }
 
-    // Fallback to summary_ranking if stage_user_list is empty
     try {
       const data = await fetchJson(`/api/live/summary_ranking?room_id=${encodeURIComponent(roomId)}`);
       const rawList = Array.isArray(data.ranking) ? data.ranking : [];
       if (rawList.length > 0) {
-        state.stageList = rawList
+        const normalized = rawList
           .map((item, idx) => normalizeStageEntry(item, idx + 1))
           .filter(Boolean)
           .sort((a, b) => a.rank - b.rank);
-        state.stageSource = 'summary_ranking';
-        state.stageUpdatedAt = Math.floor(Date.now() / 1000);
-        scheduleRender();
+        applyStageSnapshot(normalized, 'summary_ranking');
       }
     } catch (err) {
       console.warn('[SR Tracker] 無法讀取 summary_ranking:', err);
@@ -550,7 +768,6 @@
     try {
       const data = await fetchJson(`/api/live/gift_log?room_id=${encodeURIComponent(roomId)}`);
       const logs = Array.isArray(data.gift_log) ? data.gift_log : [];
-      // Reverse so oldest inserted first, keeping newest on top of feed
       for (let i = logs.length - 1; i >= 0; i--) {
         const item = logs[i];
         if (!item) continue;
@@ -561,6 +778,7 @@
           count: item.num,
           createdAt: item.created_at,
           gt: item.gt,
+          isLiveEvent: false,
         });
       }
     } catch (err) {
@@ -601,7 +819,6 @@
       return;
     }
 
-    // SHOWROOM bcsvr gift message: t === 2 (or has g + n without comment text)
     const msgType = String(payload.t ?? '');
     const isGift = msgType === '2' || (payload.g != null && payload.n != null && payload.cm == null);
     if (!isGift) return;
@@ -613,6 +830,7 @@
       count: payload.n,
       createdAt: payload.created_at,
       gt: payload.gt,
+      isLiveEvent: true,
     });
   }
 
@@ -701,12 +919,20 @@
         ui.roomTitle.textContent = state.roomName;
       }
 
+      const liveInfo = await fetchJson(`/api/live/live_info?room_id=${encodeURIComponent(roomId)}`);
+      const nextLiveId = liveInfo.live_id || null;
+      const isNewLive = state.liveId && nextLiveId && String(state.liveId) !== String(nextLiveId);
+      state.liveId = nextLiveId;
+
+      if (isNewLive) {
+        clearCurrentSessionData();
+      } else if (nextLiveId && state.users.size === 0 && state.feed.length === 0) {
+        await restoreSession(roomId, nextLiveId);
+      }
+
       await loadGiftCatalog(roomId);
       startStagePolling(roomId);
       await backfillGiftLog(roomId);
-
-      const liveInfo = await fetchJson(`/api/live/live_info?room_id=${encodeURIComponent(roomId)}`);
-      state.liveId = liveInfo.live_id || null;
 
       if (liveInfo.bcsvr_host && liveInfo.bcsvr_key && (state.isLive || Number(liveInfo.live_status) === 2)) {
         connectWebSocket(liveInfo.bcsvr_host, liveInfo.bcsvr_key);
@@ -746,7 +972,6 @@
       totalScore += score;
       totalTowers += towers;
 
-      // Pick top 2 gifts for quick summary
       const topGifts = Array.from(giftMap.entries())
         .sort((a, b) => b[1] - a[1])
         .slice(0, 2)
@@ -768,6 +993,21 @@
     return { totalScore, totalTowers, rankings };
   }
 
+  function renderDeltaBadge(delta) {
+    if (delta === 'new') return `<span class="sr-delta new">NEW</span>`;
+    if (typeof delta === 'number' && delta > 0) return `<span class="sr-delta up">▲${delta}</span>`;
+    if (typeof delta === 'number' && delta < 0) return `<span class="sr-delta down">▼${Math.abs(delta)}</span>`;
+    return '';
+  }
+
+  function renderAvatar(url, name) {
+    const initial = escapeHtml(String(name || '?').trim().slice(0, 1) || '?');
+    if (url) {
+      return `<div class="sr-avatar-wrap"><img class="sr-avatar-img" src="${escapeHtml(url)}" alt="${initial}" loading="lazy"></div>`;
+    }
+    return `<div class="sr-avatar-wrap">${initial}</div>`;
+  }
+
   function scheduleRender() {
     if (state.renderScheduled) return;
     state.renderScheduled = true;
@@ -786,13 +1026,11 @@
     ui.statUsers.textContent = formatNumber(rankings.length);
 
     if (state.activeTab === 'ranking') {
-      // Build lookup map of tracked live gift/tower stats by userId
       const trackedById = new Map();
       for (const r of rankings) {
         trackedById.set(r.userId, r);
       }
 
-      // Prefer official SHOWROOM stage_user_list so names & 1-15 order match the live podium
       if (state.stageList.length > 0) {
         const top15 = state.stageList.slice(0, 15);
         const unitLabel = state.useEventMultiplier ? 'pt' : 'G';
@@ -823,7 +1061,11 @@
 
             return `
               <div class="sr-rank-row ${topClass}">
-                <div class="sr-rank-num">${rank}</div>
+                <div class="sr-rank-col">
+                  <div class="sr-rank-num">${rank}</div>
+                  ${renderDeltaBadge(entry.delta)}
+                </div>
+                ${renderAvatar(entry.avatarUrl, entry.name)}
                 <div class="sr-user-info">
                   <div class="sr-user-name">${escapeHtml(entry.name)}${towerBadge}</div>
                   <div class="sr-user-meta">${escapeHtml(metaText)}</div>
@@ -857,14 +1099,17 @@
           const towerBadge = r.towers > 0 ? `<span class="sr-tower-badge">🗼×${r.towers}</span>` : '';
           return `
             <div class="sr-rank-row ${topClass}">
-              <div class="sr-rank-num">${rank}</div>
+              <div class="sr-rank-col">
+                <div class="sr-rank-num">${rank}</div>
+              </div>
+              ${renderAvatar('', r.name)}
               <div class="sr-user-info">
                 <div class="sr-user-name">${escapeHtml(r.name)}${towerBadge}</div>
                 <div class="sr-user-meta">${escapeHtml(r.topGifts || `共 ${r.count} 件`)}</div>
               </div>
               <div class="sr-score">
-                <div class="sr-score-main">${formatNumber(r.score)}</div>
-                <div class="sr-score-sub">${unitLabel} · ${r.count}件</div>
+                <div class="sr-score-main">${formatNumber(r.score)} ${unitLabel}</div>
+                <div class="sr-score-sub">${r.count}件</div>
               </div>
             </div>
           `;
@@ -873,7 +1118,7 @@
 
       const moreNote =
         rankings.length > 15
-          ? `<div class="sr-more-note">僅顯示第 1–15 名（共 ${rankings.length} 人，匯出 CSV 可檢視全部）</div>`
+          ? `<div class="sr-more-note">僅顯示第 1–15 名（共 ${rankings.length} 人，匯出排行 CSV 可檢視全部）</div>`
           : '';
       ui.body.innerHTML = rowsHtml + moreNote;
     } else {
@@ -888,8 +1133,12 @@
         .map((ev) => {
           const mult = getMultiplier(ev.free);
           const pts = ev.baseTotal * mult;
+          const iconHtml = ev.giftImage
+            ? `<img class="sr-feed-icon" src="${escapeHtml(ev.giftImage)}" alt="" loading="lazy">`
+            : '';
           return `
             <div class="sr-feed-row ${ev.isTower ? 'is-tower' : ''}">
+              ${iconHtml}
               <div class="sr-feed-left">
                 <div class="sr-feed-top">
                   <span class="sr-feed-time">${formatTime(ev.createdAt)}</span>
@@ -905,6 +1154,54 @@
     }
   }
 
+  async function copyTop15Text() {
+    const { totalScore, totalTowers, rankings } = computeFilteredStats();
+    const unitLabel = state.useEventMultiplier ? 'pt' : 'G';
+    const trackedById = new Map();
+    for (const r of rankings) trackedById.set(r.userId, r);
+
+    const lines = [
+      `【${state.roomName || state.roomUrlKey || 'SHOWROOM'}】壇上 1-15 即時統計`,
+      `累計已抓：${formatNumber(totalScore)} ${unitLabel}｜塔數：${formatNumber(totalTowers)}｜送禮人數：${rankings.length}`,
+      '---',
+    ];
+
+    if (state.stageList.length > 0) {
+      state.stageList.slice(0, 15).forEach((entry) => {
+        const t = trackedById.get(entry.userId);
+        const towerStr = t && t.towers > 0 ? ` 🗼×${t.towers}` : '';
+        const gStr = t ? `${formatNumber(t.score)} ${unitLabel}` : '尚未抓到';
+        const ptStr = entry.hasOfficialPoint ? ` (官方 ${formatNumber(entry.point)} pt)` : '';
+        lines.push(`${entry.rank}. ${entry.name}${towerStr} — ${gStr}${ptStr}`);
+      });
+    } else {
+      rankings.slice(0, 15).forEach((r, idx) => {
+        const towerStr = r.towers > 0 ? ` 🗼×${r.towers}` : '';
+        lines.push(`${idx + 1}. ${r.name}${towerStr} — ${formatNumber(r.score)} ${unitLabel} (${r.count}件)`);
+      });
+    }
+
+    const text = lines.join('\n');
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch (_) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+
+    if (ui && ui.btnCopy) {
+      const prev = ui.btnCopy.textContent;
+      ui.btnCopy.textContent = '已複製 ✓';
+      setTimeout(() => {
+        if (ui && ui.btnCopy) ui.btnCopy.textContent = prev;
+      }, 1800);
+    }
+  }
+
   function csvCell(v) {
     const s = String(v ?? '');
     if (s.includes(',') || s.includes('"') || s.includes('\n')) {
@@ -913,25 +1210,43 @@
     return s;
   }
 
-  function exportCSV() {
-    const { rankings } = computeFilteredStats();
-    const lines = [
-      ['排名', '用戶ID', '用戶名稱', '塔數', '送禮件數', state.useEventMultiplier ? '累計分數(2.5x pt)' : '累計分數(G)', '主要禮物'].map(csvCell).join(','),
-    ];
-    rankings.forEach((r, idx) => {
-      lines.push([idx + 1, r.userId, r.name, r.towers, r.count, Math.round(r.score), r.topGifts].map(csvCell).join(','));
-    });
-
+  function downloadCsv(filename, lines) {
     const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
     a.href = url;
-    a.download = `showroom-${state.roomUrlKey || 'room'}-ranking-${stamp}.csv`;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
+  }
+
+  function handleExportCSV() {
+    const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
+    const unitLabel = state.useEventMultiplier ? '2.5x pt' : 'G';
+
+    if (state.activeTab === 'feed') {
+      const filteredFeed = state.feed.filter((ev) => matchesFilter(ev.unitPoint, ev.free, ev.isTower));
+      const lines = [
+        ['時間', '用戶ID', '用戶名稱', '禮物ID', '禮物名稱', '是否為塔', '數量', `分數(${unitLabel})`].map(csvCell).join(','),
+      ];
+      filteredFeed.forEach((ev) => {
+        const pts = ev.baseTotal * getMultiplier(ev.free);
+        lines.push([formatTime(ev.createdAt), ev.userId, ev.userName, ev.giftId, ev.giftName, ev.isTower ? '是' : '否', ev.count, Math.round(pts)].map(csvCell).join(','));
+      });
+      downloadCsv(`showroom-${state.roomUrlKey || 'room'}-feed-${stamp}.csv`, lines);
+      return;
+    }
+
+    const { rankings } = computeFilteredStats();
+    const lines = [
+      ['排名', '用戶ID', '用戶名稱', '塔數', '送禮件數', `累計分數(${unitLabel})`, '主要禮物'].map(csvCell).join(','),
+    ];
+    rankings.forEach((r, idx) => {
+      lines.push([idx + 1, r.userId, r.name, r.towers, r.count, Math.round(r.score), r.topGifts].map(csvCell).join(','));
+    });
+    downloadCsv(`showroom-${state.roomUrlKey || 'room'}-ranking-${stamp}.csv`, lines);
   }
 
   function start() {
@@ -940,7 +1255,10 @@
     loadPrefs();
     initRoomSession();
 
-    // Handle SPA URL changes if user switches rooms without full reload
+    window.addEventListener('beforeunload', () => {
+      persistSessionNow();
+    });
+
     let lastPath = window.location.pathname;
     setInterval(() => {
       if (window.location.pathname !== lastPath) {
@@ -950,10 +1268,14 @@
           stopStagePolling();
           state.users.clear();
           state.stageList = [];
+          state.prevRankByUser.clear();
           state.stageSource = '';
           state.stageUpdatedAt = 0;
           state.feed = [];
           state.seenKeys.clear();
+          state.unknownGifts.clear();
+          state.liveId = null;
+          updateUnknownBadge();
           reconnectNow();
         }
       }
