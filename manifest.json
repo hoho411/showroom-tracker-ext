@@ -1,13 +1,18 @@
 {
   "manifest_version": 3,
   "name": "SHOWROOM 即時掉塔／送禮統計",
-  "version": "1.0.0",
-  "description": "在 SHOWROOM Live 直播頁面即時追蹤本場送禮、掉塔次數與分數排名。",
+  "version": "1.1.0",
+  "description": "在 SHOWROOM Live 直播頁面即時追蹤官方壇上 1-15 排名、掉塔次數、已抓 G 數與送禮流水。",
   "permissions": ["storage"],
   "host_permissions": [
     "https://www.showroom-live.com/*",
     "https://online.showroom-live.com/*"
   ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "content_scripts": [
     {
       "matches": ["https://www.showroom-live.com/r/*"],
